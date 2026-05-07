@@ -1,53 +1,58 @@
 # Mini SQL Storage Engine
 
-A small SQL-style storage engine in Go. It is intentionally a toy, but it
-implements the core pieces you would expect to discuss in a storage-engine
-resume project:
+A minimum but credible SQL-style storage engine in Go. It is a toy project, not
+a production database, but it implements real storage-engine concepts:
 
-- append-only persisted records under `./data`
+- persisted append-only records under `./data`
 - a persisted B+ tree primary-key index
-- point lookup and sorted range scan
+- point lookups and sorted range scans
 - MVCC-style transaction snapshots
-- concurrent readers and writers
-- write-ahead logging with startup recovery
+- concurrent readers and writers protected by mutexes
+- write-ahead logging and startup recovery
 
-The API stores one default table shape: `int primary key -> string payload`.
-There is no SQL parser; the engine exposes a compact SQL-like API instead.
+The engine stores one logical table shape: `int primary key -> string payload`.
+There is no SQL parser yet; callers use a compact SQL-like API.
 
-## Run
+## Architecture
 
-```bash
-go test ./...
-go run ./cmd/minisql
+```mermaid
+flowchart TD
+    CLI[cmd/minisql demo] --> Engine[internal/engine API]
+    Engine --> Txn[internal/txn<br/>txn ids + snapshots]
+    Engine --> WAL[internal/wal<br/>wal.jsonl]
+    Engine --> Store[internal/storage<br/>records.jsonl]
+    Engine --> Index[internal/btree<br/>index.json]
+    WAL --> Recovery[Startup recovery]
+    Recovery --> Store
+    Recovery --> Index
 ```
 
-Example demo output:
+Text view:
 
 ```text
-point lookup key=3 ok=true value="user-03"
-range scan 2..5: [{2 user-02} {3 user-03} {4 user-04} {5 user-05}]
-reader 0 saw 8 rows
-reader 1 saw 8 rows
-reader 2 saw 8 rows
-writer committed key=9
-after reopen: [{1 user-01} {2 user-02} {3 user-03} {4 user-04} {5 user-05} {6 user-06} {7 user-07} {8 user-08} {9 user-09}]
+Put(txn, key, value)
+  -> append PUT to wal.jsonl
+  -> store in the transaction write set
+
+Commit(txn)
+  -> allocate commit timestamp
+  -> append COMMIT to wal.jsonl
+  -> append committed versions to records.jsonl
+  -> update and persist B+ tree index.json
+
+Open(path)
+  -> load committed record versions
+  -> scan WAL
+  -> replay committed WAL transactions not already in records.jsonl
+  -> ignore rolled-back or incomplete transactions
 ```
 
-Reader line ordering may vary because the demo includes goroutines.
-
-## Layout
-
-- `cmd/minisql/main.go`: runnable demo
-- `internal/engine`: public engine API and layer coordination
-- `internal/storage`: append-only record persistence
-- `internal/btree`: in-memory B+ tree with JSON persistence
-- `internal/txn`: transaction IDs and commit timestamp management
-- `internal/wal`: JSON-lines write-ahead log and recovery scan
-
-## API
+## Supported API
 
 ```go
 db, _ := engine.Open("./data")
+defer db.Close()
+
 tx, _ := db.Begin()
 _ = db.Put(tx, 1, "alice")
 _ = db.Commit(tx)
@@ -55,50 +60,119 @@ _ = db.Commit(tx)
 readTx, _ := db.Begin()
 value, ok, _ := db.Get(readTx, 1)
 rows, _ := db.Scan(readTx, 1, 10)
+_ = db.Rollback(readTx)
 ```
 
-## Architecture
+Core methods:
 
-Writes first append `PUT` records to `wal.jsonl`. Commit appends a `COMMIT`
-record and then appends durable versions to `records.jsonl`. On startup,
-recovery scans the WAL, replays transactions with a commit record, and ignores
-transactions without one. Replay is idempotent for this toy engine because
-applied `(txnID, key)` pairs are detected from the record file.
+- `Open(path)` creates or opens a database directory.
+- `Begin()` returns a transaction with a stable snapshot timestamp.
+- `Put(txn, key, value)` writes to the transaction's private write set and WAL.
+- `Get(txn, key)` returns the transaction's own write or the visible committed version.
+- `Scan(txn, start, end)` returns sorted rows in key order.
+- `Commit(txn)` makes writes durable and visible to future transactions.
+- `Rollback(txn)` drops the write set and records rollback in the WAL.
 
-Records are append-only versions:
+## B+ Tree
+
+`internal/btree` implements a small B+ tree with real node splits. Internal
+nodes hold separator keys; leaf nodes hold key/value pairs and are linked for
+range scans. `Insert`, `Get`, and `RangeScan` are covered by tests for:
+
+- many inserts across multiple splits
+- missing keys
+- range boundaries
+- sorted scan results
+- updating an existing key
+- save and reload from `index.json`
+
+## MVCC
+
+Each transaction gets a snapshot timestamp when it begins. Each committed record
+version stores `txnID` and `commitTS`.
+
+Visibility rules:
+
+- a transaction sees its own uncommitted writes
+- other transactions do not see uncommitted writes
+- an older reader keeps seeing the newest version committed at its snapshot
+- a new reader sees later committed versions
+
+This is intentionally simple MVCC: there are no deletes, no compaction, and no
+write-write conflict detection.
+
+## WAL And Recovery
+
+`wal.jsonl` is a JSON-lines log with records like:
 
 ```text
-key, value, txnID, commitTS
+BEGIN    {txn_id}
+PUT      {txn_id, key, value}
+COMMIT   {txn_id, commit_ts}
+ROLLBACK {txn_id}
 ```
 
-The B+ tree maps each key to the latest committed record offset. MVCC reads use
-the index to enumerate candidate keys for scans, then choose the newest version
-whose commit timestamp is less than or equal to the transaction snapshot.
-Uncommitted writes live only in the writer's transaction buffer, so other
-transactions cannot observe them.
+Recovery scans the WAL on startup. It replays only transactions with a `COMMIT`
+record, skips transactions with `ROLLBACK`, and ignores incomplete transactions
+that have writes but no commit. Replay is idempotent because applied `(txnID,
+key)` pairs are detected from `records.jsonl`.
 
-The B+ tree uses a small configurable order. Leaf splits copy the first key of
-the new right leaf into the parent, while values remain in leaves. Leaf links
-make range scans sorted and straightforward. The tree is persisted to
-`index.json` and rebuilt with leaf links when reopened.
+If a transaction writes the same key multiple times before commit, recovery uses
+the last write for that key, matching the in-memory transaction write set.
 
-Concurrency is handled with mutexes:
+## Concurrency
 
-- engine state uses an `RWMutex`
-- record and WAL files serialize appends
-- transaction timestamp allocation is protected by a mutex
+The engine uses a straightforward concurrency strategy:
 
-Concurrent readers can run together, while commits take the write lock while
-installing new versions and saving the index.
+- `Engine` uses `sync.RWMutex` around shared versions and index state.
+- storage and WAL files serialize appends with `sync.Mutex`.
+- transaction ID and commit timestamp allocation are mutex-protected.
 
-## Simplifications
+Concurrent readers can run together. Commits take the write lock while durable
+versions and the B+ tree are updated.
+
+## Run Tests
+
+```bash
+go test ./...
+```
+
+Optional race check:
+
+```bash
+go test -race ./...
+```
+
+## Run Demo
+
+```bash
+go run ./cmd/minisql
+```
+
+Example output:
+
+```text
+point lookup key=3 ok=true value="user-03"
+range scan 2..5: [{2 user-02} {3 user-03} {4 user-04} {5 user-05}]
+mvcc before writer commit key=3 value="user-03"
+mvcc old reader after commit key=3 value="user-03"
+mvcc fresh reader key=3 value="user-03-updated"
+reader 0 saw 8 rows
+reader 1 saw 8 rows
+reader 2 saw 8 rows
+writer committed key=9
+after reopen: [{1 user-01} {2 user-02} {3 user-03-updated} {4 user-04} {5 user-05} {6 user-06} {7 user-07} {8 user-08} {9 user-09}]
+```
+
+Goroutine line ordering can vary. Concurrent readers may see either the state
+before or after the concurrent writer depending on when their transaction begins.
+
+## Limitations
 
 - one logical table only
-- no SQL parser, schema catalog, deletes, compaction, page cache, or buffer pool
+- no SQL parser or schema catalog
+- no deletes, secondary indexes, compaction, or vacuuming
 - JSON-lines files instead of binary pages
-- index persistence is full-file JSON rewrite on commit
-- rollback only marks the WAL and drops the in-memory write buffer
-- no conflict detection beyond snapshot visibility
-
-These choices keep the implementation compact enough to read in one sitting
-while still demonstrating the main mechanics.
+- full-file JSON persistence for the B+ tree
+- no buffer pool or page cache
+- no strict serializable isolation or write conflict detection

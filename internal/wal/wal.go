@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -80,6 +81,20 @@ type TxnReplay struct {
 	Writes   []Record
 }
 
+// Recover reads wal.jsonl and returns only transactions with a durable COMMIT
+// record. The WAL format is one JSON object per line:
+//
+//	BEGIN  {txn_id}
+//	PUT    {txn_id, key, value}
+//	COMMIT {txn_id, commit_ts}
+//	ROLLBACK {txn_id}
+//
+// Replay rules are deliberately simple: committed transactions are replayed in
+// commit timestamp order, rolled-back transactions are ignored, and transactions
+// with PUT records but no COMMIT are treated as incomplete crash leftovers. If a
+// transaction updates the same key multiple times, only its last PUT for that
+// key is replayed, matching normal Commit behavior where the transaction write
+// set is a key/value map.
 func Recover(dir string) ([]TxnReplay, uint64, error) {
 	path := filepath.Join(dir, FileName)
 	file, err := os.Open(path)
@@ -123,7 +138,30 @@ func Recover(dir string) ([]TxnReplay, uint64, error) {
 		if rolledBack[txnID] {
 			continue
 		}
-		replay = append(replay, TxnReplay{TxnID: txnID, CommitTS: commitTS, Writes: writes[txnID]})
+		replay = append(replay, TxnReplay{TxnID: txnID, CommitTS: commitTS, Writes: coalesceWrites(writes[txnID])})
 	}
+	sort.Slice(replay, func(i, j int) bool {
+		if replay[i].CommitTS == replay[j].CommitTS {
+			return replay[i].TxnID < replay[j].TxnID
+		}
+		return replay[i].CommitTS < replay[j].CommitTS
+	})
 	return replay, maxCommitTS, nil
+}
+
+func coalesceWrites(records []Record) []Record {
+	lastByKey := make(map[int]Record, len(records))
+	var order []int
+	for _, r := range records {
+		if _, exists := lastByKey[r.Key]; !exists {
+			order = append(order, r.Key)
+		}
+		lastByKey[r.Key] = r
+	}
+	sort.Ints(order)
+	out := make([]Record, 0, len(order))
+	for _, key := range order {
+		out = append(out, lastByKey[key])
+	}
+	return out
 }

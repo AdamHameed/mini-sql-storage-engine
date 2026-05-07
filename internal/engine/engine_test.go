@@ -43,6 +43,71 @@ func TestMVCCSnapshotIsolation(t *testing.T) {
 	}
 }
 
+func TestTransactionSeesOwnWrites(t *testing.T) {
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tx, _ := db.Begin()
+	if err := db.Put(tx, 7, "self-visible"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := db.Get(tx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != "self-visible" {
+		t.Fatalf("own write got %q ok=%v", got, ok)
+	}
+	rows, err := db.Scan(tx, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rows, []Row{{Key: 7, Value: "self-visible"}}) {
+		t.Fatalf("scan did not include own write: %v", rows)
+	}
+}
+
+func TestReaderSnapshotSeesOldVersionAfterUpdateCommit(t *testing.T) {
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	seed, _ := db.Begin()
+	_ = db.Put(seed, 1, "v1")
+	if err := db.Commit(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, _ := db.Begin()
+	writer, _ := db.Begin()
+	_ = db.Put(writer, 1, "v2")
+	if err := db.Commit(writer); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok, err := db.Get(reader, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != "v1" {
+		t.Fatalf("old snapshot got %q ok=%v want v1", got, ok)
+	}
+
+	fresh, _ := db.Begin()
+	got, ok, err = db.Get(fresh, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != "v2" {
+		t.Fatalf("fresh snapshot got %q ok=%v want v2", got, ok)
+	}
+}
+
 func TestConcurrentReadersAndWriters(t *testing.T) {
 	db, err := Open(t.TempDir())
 	if err != nil {
@@ -167,5 +232,62 @@ func TestWALRecoveryAndUncommittedIgnored(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rows, []Row{{Key: 1, Value: "committed-from-wal"}}) {
 		t.Fatalf("rows after second reopen got %v", rows)
+	}
+}
+
+func TestRollbackDoesNotRecoverAsCommitted(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, _ := db.Begin()
+	if err := db.Put(tx, 1, "rolled-back"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Rollback(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	read, _ := reopened.Begin()
+	if _, ok, err := reopened.Get(read, 1); err != nil || ok {
+		t.Fatalf("rolled-back write recovered: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestWALRecoveryUsesLastWriteForSameKey(t *testing.T) {
+	dir := t.TempDir()
+	log, err := wal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = log.Append(wal.Record{Type: wal.Begin, TxnID: 200})
+	_ = log.Append(wal.Record{Type: wal.Put, TxnID: 200, Key: 1, Value: "first"})
+	_ = log.Append(wal.Record{Type: wal.Put, TxnID: 200, Key: 1, Value: "second"})
+	_ = log.Append(wal.Record{Type: wal.Commit, TxnID: 200, CommitTS: 1})
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, _ := db.Begin()
+	got, ok, err := db.Get(tx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != "second" {
+		t.Fatalf("recovered duplicate write got %q ok=%v", got, ok)
 	}
 }

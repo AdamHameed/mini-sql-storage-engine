@@ -33,6 +33,71 @@ func TestInsertGetAndRangeScan(t *testing.T) {
 	}
 }
 
+func TestMissingKeysAndRangeBoundaries(t *testing.T) {
+	tree := New(4)
+	for _, key := range []int{2, 4, 6, 8} {
+		tree.Insert(key, int64(key))
+	}
+
+	if _, ok := tree.Get(5); ok {
+		t.Fatal("missing key 5 was found")
+	}
+	if got := tree.RangeScan(9, 1); len(got) != 0 {
+		t.Fatalf("reverse range got %v want empty", got)
+	}
+
+	entries := tree.RangeScan(3, 7)
+	var got []int
+	for _, ent := range entries {
+		got = append(got, ent.Key)
+	}
+	want := []int{4, 6}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("exclusive boundary gaps got %v want %v", got, want)
+	}
+
+	entries = tree.RangeScan(4, 4)
+	if len(entries) != 1 || entries[0].Key != 4 {
+		t.Fatalf("single-key boundary got %v", entries)
+	}
+}
+
+func TestNodeSplittingAndSortedLargeRange(t *testing.T) {
+	tree := New(3)
+	for i := 50; i >= 1; i-- {
+		tree.Insert(i, int64(i*10))
+	}
+	if tree.Root.Leaf {
+		t.Fatal("expected root to split into an internal node")
+	}
+
+	entries := tree.RangeScan(1, 50)
+	if len(entries) != 50 {
+		t.Fatalf("got %d entries want 50", len(entries))
+	}
+	for i, ent := range entries {
+		wantKey := i + 1
+		if ent.Key != wantKey || ent.Value != int64(wantKey*10) {
+			t.Fatalf("entry %d got %+v want key=%d value=%d", i, ent, wantKey, wantKey*10)
+		}
+	}
+}
+
+func TestUpdateExistingKey(t *testing.T) {
+	tree := New(4)
+	tree.Insert(10, 100)
+	tree.Insert(10, 200)
+
+	got, ok := tree.Get(10)
+	if !ok || got != 200 {
+		t.Fatalf("updated key got %d ok=%v", got, ok)
+	}
+	entries := tree.RangeScan(1, 20)
+	if len(entries) != 1 || entries[0].Value != 200 {
+		t.Fatalf("duplicate key appeared in scan: %v", entries)
+	}
+}
+
 func TestPersistAndReload(t *testing.T) {
 	dir := t.TempDir()
 	tree := New(4)

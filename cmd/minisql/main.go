@@ -34,7 +34,19 @@ func main() {
 	fmt.Printf("point lookup key=3 ok=%v value=%q\n", ok, value)
 	rows, _ := db.Scan(readTx, 2, 5)
 	fmt.Printf("range scan 2..5: %v\n", rows)
+
+	writerTx, _ := db.Begin()
+	_ = db.Put(writerTx, 3, "user-03-updated")
+	beforeCommit, _, _ := db.Get(readTx, 3)
+	fmt.Printf("mvcc before writer commit key=3 value=%q\n", beforeCommit)
+	_ = db.Commit(writerTx)
+	stillOld, _, _ := db.Get(readTx, 3)
+	fmt.Printf("mvcc old reader after commit key=3 value=%q\n", stillOld)
 	_ = db.Rollback(readTx)
+	freshTx, _ := db.Begin()
+	fresh, _, _ := db.Get(freshTx, 3)
+	fmt.Printf("mvcc fresh reader key=3 value=%q\n", fresh)
+	_ = db.Rollback(freshTx)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 3; i++ {

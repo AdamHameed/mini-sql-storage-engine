@@ -82,6 +82,10 @@ func Open(path string) (*Engine, error) {
 	}
 	e.txns = txn.NewManager(maxCommitTS)
 
+	// WAL recovery installs committed transactions that reached the log but
+	// may not have reached records.jsonl before a crash. Already-applied
+	// (txnID, key) pairs are skipped so reopening the same directory is
+	// idempotent.
 	for _, tx := range replay {
 		e.txns.Observe(tx.TxnID, tx.CommitTS)
 		for _, wr := range tx.Writes {
